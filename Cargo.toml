@@ -1,0 +1,10 @@
+[package]
+name = "nqptp-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust port of the nqptp reference implementation"
+license-file = "LICENSE"
+readme = "README.md"
+repository = "https://github.com/ibiscum/nqptp-rs"
+
+[dependencies]
