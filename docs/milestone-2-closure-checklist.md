@@ -21,7 +21,14 @@ This checklist defines the exact exit criteria for closing Milestone 2.
   - [shm_integration.rs](/opt/data/nqptp-rs/tests/shm_integration.rs)
 - Cross-language ABI test:
   - [shm_abi_cross_language.rs](/opt/data/nqptp-rs/tests/shm_abi_cross_language.rs)
+- Linux validation command/evidence:
+  - `cargo fmt --check && cargo clippy --all-targets && cargo test && cargo check` (all pass)
+  - `cargo test` observed totals: 23 passed, 0 failed
+  - ABI-specific passing tests:
+    - `shm::tests::validates_shm_layout_size_alignment_and_offsets`
+    - `rust_and_c_share_shm_layout_and_values`
+    - `shm_version_and_double_write_consistency_are_preserved`
 
 ## Current status
 
-Milestone 2 remains **In progress** until Linux-focused closure criteria are all complete and checked.
+Milestone 2 closure criteria are complete for Linux-focused scope.

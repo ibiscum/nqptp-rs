@@ -30,6 +30,7 @@ This document tracks concrete issue-sized work items for the Rust port.
 
 ### Issue 4 — SHM ABI and Writer
 - **Goal:** Publish compatible timing state with ordered writes.
+- **Status:** Done
 - **Acceptance criteria:**
   - Struct layout is ABI-safe and versioned.
   - Main then secondary copy semantics are preserved.

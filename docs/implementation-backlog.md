@@ -12,16 +12,17 @@
 - [x] Ensure one client’s `T` cannot clear another client’s state.
 
 ## Milestone 2 — Shared Memory ABI
-- [ ] Implement SHM opening/creation and lifecycle for each client.
-- [ ] Implement ABI-compatible struct writes with ordered main/secondary updates.
-- [ ] Validate layout/size/alignment against reference expectations.
-- [ ] Add integration tests for SHM version and consistency semantics.
+- [x] Implement SHM opening/creation and lifecycle for each client.
+- [x] Implement ABI-compatible struct writes with ordered main/secondary updates.
+- [x] Validate layout/size/alignment against reference expectations.
+- [x] Add integration tests for SHM version and consistency semantics.
 
 ### Milestone 2 — Remaining test tasks
 - [x] Add Rust ABI layout assertions (`size`, `align`, `offset`) for SHM structs.
 - [x] Add cross-language C↔Rust SHM interoperability test.
 - [x] Add external-process read/write validation for SHM binary layout.
 - [x] Add custom SHM directory lifecycle test to cover non-default base paths.
+- [x] Run and capture Linux validation results (23/23 tests passed, 0 failed).
 
 ## Milestone 3 — PTP Ingestion and Message Parsing
 - [ ] Open and monitor UDP 319/320 sockets for IPv4 and IPv6.
