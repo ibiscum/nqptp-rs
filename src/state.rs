@@ -1,6 +1,6 @@
 use crate::control::{ControlCommand, ControlMessage};
 use crate::ptp::PtpAnnounceMessage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 pub const MAX_CLOCKS: usize = 64;
@@ -13,6 +13,7 @@ pub const WAKEUP_RETRY_INTERVAL_NS: u64 = 1_000_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
     EmptyClientName,
+    InvalidClientName(String),
     ClientNameTooLong { max_len: usize },
     ClientLimitReached { max_clients: usize },
 }
@@ -21,6 +22,9 @@ impl core::fmt::Display for StateError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::EmptyClientName => write!(f, "client shared memory interface name is empty"),
+            Self::InvalidClientName(name) => {
+                write!(f, "invalid client shared memory interface name: {name}")
+            }
             Self::ClientNameTooLong { max_len } => {
                 write!(
                     f,
@@ -73,23 +77,36 @@ pub struct WakeUpSequenceRequest {
 }
 
 impl DaemonState {
-    pub fn upsert_client(
-        &mut self,
-        shm_interface_name: String,
-    ) -> Result<&mut ClientState, StateError> {
+    fn canonical_client_name(shm_interface_name: &str) -> Result<String, StateError> {
         if shm_interface_name.is_empty() {
             return Err(StateError::EmptyClientName);
         }
-        if shm_interface_name.len() > MAX_CLIENT_INTERFACE_NAME_LEN {
+        let leaf = shm_interface_name
+            .strip_prefix('/')
+            .unwrap_or(shm_interface_name);
+        if leaf.is_empty() || leaf.contains('/') {
+            return Err(StateError::InvalidClientName(
+                shm_interface_name.to_string(),
+            ));
+        }
+        if leaf.len() > MAX_CLIENT_INTERFACE_NAME_LEN {
             return Err(StateError::ClientNameTooLong {
                 max_len: MAX_CLIENT_INTERFACE_NAME_LEN,
             });
         }
+        Ok(format!("/{leaf}"))
+    }
 
-        if self.clients.contains_key(&shm_interface_name) {
+    pub fn upsert_client(
+        &mut self,
+        shm_interface_name: String,
+    ) -> Result<&mut ClientState, StateError> {
+        let canonical_name = Self::canonical_client_name(&shm_interface_name)?;
+
+        if self.clients.contains_key(&canonical_name) {
             return Ok(self
                 .clients
-                .get_mut(&shm_interface_name)
+                .get_mut(&canonical_name)
                 .expect("existing client should be present"));
         }
 
@@ -100,9 +117,9 @@ impl DaemonState {
         }
 
         self.clients.insert(
-            shm_interface_name.clone(),
+            canonical_name.clone(),
             ClientState {
-                shm_interface_name: shm_interface_name.clone(),
+                shm_interface_name: canonical_name.clone(),
                 clock_is_active: false,
                 clock_validity_expiration_time: 0,
                 reset_clock_smoothing: false,
@@ -112,12 +129,13 @@ impl DaemonState {
 
         Ok(self
             .clients
-            .get_mut(&shm_interface_name)
+            .get_mut(&canonical_name)
             .expect("newly inserted client should be present"))
     }
 
     pub fn client(&self, shm_interface_name: &str) -> Option<&ClientState> {
-        self.clients.get(shm_interface_name)
+        let canonical_name = Self::canonical_client_name(shm_interface_name).ok()?;
+        self.clients.get(&canonical_name)
     }
 
     pub fn client_count(&self) -> usize {
@@ -133,8 +151,7 @@ impl DaemonState {
     }
 
     pub fn client_clock_is_active(&self, shm_interface_name: &str) -> Option<bool> {
-        self.clients
-            .get(shm_interface_name)
+        self.client(shm_interface_name)
             .map(|client| client.clock_is_active)
     }
 
@@ -142,7 +159,10 @@ impl DaemonState {
         &mut self,
         shm_interface_name: &str,
     ) -> Result<bool, StateError> {
-        let client = self.upsert_client(shm_interface_name.to_string())?;
+        let canonical_name = Self::canonical_client_name(shm_interface_name)?;
+        let Some(client) = self.clients.get_mut(&canonical_name) else {
+            return Ok(false);
+        };
         let should_reset = client.reset_clock_smoothing;
         client.reset_clock_smoothing = false;
         Ok(should_reset)
@@ -176,12 +196,16 @@ impl DaemonState {
             ControlCommand::Timing { peers } => {
                 client.clock_is_active = false;
                 client.clock_sources.clear();
+                let mut seen = HashSet::new();
 
                 for peer in peers {
                     if client.clock_sources.len() >= MAX_CLOCKS {
                         break;
                     }
                     if let Ok(ip) = peer.parse::<IpAddr>() {
+                        if !seen.insert(ip) {
+                            continue;
+                        }
                         client.clock_sources.push(ClockSource {
                             ip,
                             follow_up_number: 0,
@@ -196,7 +220,7 @@ impl DaemonState {
                     }
                 }
 
-                if peers.is_empty() {
+                if client.clock_sources.is_empty() {
                     client.clock_validity_expiration_time = 0;
                 } else {
                     client.clock_validity_expiration_time = reception_time_ns + 5_000_000_000;
@@ -248,12 +272,13 @@ impl DaemonState {
         peer_ip: IpAddr,
         announce: &PtpAnnounceMessage,
     ) -> Result<(), StateError> {
+        let canonical_name = Self::canonical_client_name(shm_interface_name)?;
         self.record_announce(
-            shm_interface_name,
+            &canonical_name,
             peer_ip,
             announce.header.source_clock_identity,
         )?;
-        if let Some(clock) = self.clients.get_mut(shm_interface_name).and_then(|client| {
+        if let Some(clock) = self.clients.get_mut(&canonical_name).and_then(|client| {
             client
                 .clock_sources
                 .iter_mut()
@@ -538,5 +563,67 @@ mod tests {
                 .take_reset_clock_smoothing("/kitchen")
                 .expect("smoothing reset should clear after read")
         );
+    }
+
+    #[test]
+    fn canonicalizes_client_names_for_upsert_and_lookup() {
+        let mut state = DaemonState::default();
+        state
+            .upsert_client("kitchen".to_string())
+            .expect("upsert without slash should work");
+        state
+            .upsert_client("/kitchen".to_string())
+            .expect("upsert with slash should reuse client");
+        assert_eq!(state.client_count(), 1);
+        assert!(state.client("kitchen").is_some());
+        assert!(state.client("/kitchen").is_some());
+    }
+
+    #[test]
+    fn timing_deduplicates_peers_and_ignores_invalid_peers_for_validity() {
+        let mut state = DaemonState::default();
+        state
+            .apply_control_message(
+                &ControlMessage {
+                    shm_interface_name: "/kitchen".to_string(),
+                    command: ControlCommand::Timing {
+                        peers: vec![
+                            "192.168.1.10".to_string(),
+                            "192.168.1.10".to_string(),
+                            "not-an-ip".to_string(),
+                        ],
+                    },
+                },
+                100,
+            )
+            .expect("timing should apply");
+        let client = state.client("/kitchen").expect("client exists");
+        assert_eq!(client.clock_sources.len(), 1);
+        assert_eq!(client.clock_validity_expiration_time, 5_000_000_100);
+
+        state
+            .apply_control_message(
+                &ControlMessage {
+                    shm_interface_name: "/kitchen".to_string(),
+                    command: ControlCommand::Timing {
+                        peers: vec!["not-an-ip".to_string()],
+                    },
+                },
+                200,
+            )
+            .expect("timing should apply");
+        let client = state.client("/kitchen").expect("client exists");
+        assert!(client.clock_sources.is_empty());
+        assert_eq!(client.clock_validity_expiration_time, 0);
+    }
+
+    #[test]
+    fn take_reset_clock_smoothing_does_not_create_unknown_client() {
+        let mut state = DaemonState::default();
+        let should_reset = state
+            .take_reset_clock_smoothing("/unknown")
+            .expect("unknown client should not error");
+        assert!(!should_reset);
+        assert_eq!(state.client_count(), 0);
     }
 }

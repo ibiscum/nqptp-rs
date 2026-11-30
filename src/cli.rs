@@ -29,11 +29,15 @@ impl CliArgs {
             match arg.as_str() {
                 "-V" => show_version = true,
                 "-h" => show_help = true,
-                "-v" => verbosity = Verbosity::V,
-                "-vv" => verbosity = Verbosity::Vv,
-                "-vvv" => verbosity = Verbosity::Vvv,
+                "-v" => verbosity = verbosity.max(Verbosity::V),
+                "-vv" => verbosity = verbosity.max(Verbosity::Vv),
+                "-vvv" => verbosity = verbosity.max(Verbosity::Vvv),
                 _ => return Err(DaemonError::UnknownOption(arg)),
             }
+        }
+
+        if show_help {
+            show_version = false;
         }
 
         Ok(Self {
@@ -61,5 +65,43 @@ mod tests {
         let args = vec!["nqptp-rs".to_string(), "--invalid".to_string()];
         let err = CliArgs::parse(args).expect_err("unknown option should fail");
         assert_eq!(err.to_string(), "unknown option: --invalid");
+    }
+
+    #[test]
+    fn parses_help_flag() {
+        let args = vec!["nqptp-rs".to_string(), "-h".to_string()];
+        let parsed = CliArgs::parse(args).expect("help option should parse");
+        assert!(parsed.show_help);
+        assert!(!parsed.show_version);
+        assert_eq!(parsed.verbosity, Verbosity::Quiet);
+    }
+
+    #[test]
+    fn help_takes_precedence_over_version() {
+        let args = vec!["nqptp-rs".to_string(), "-V".to_string(), "-h".to_string()];
+        let parsed = CliArgs::parse(args).expect("help and version should parse");
+        assert!(parsed.show_help);
+        assert!(!parsed.show_version);
+    }
+
+    #[test]
+    fn repeated_verbosity_keeps_highest_level() {
+        let args = vec![
+            "nqptp-rs".to_string(),
+            "-v".to_string(),
+            "-vvv".to_string(),
+            "-vv".to_string(),
+        ];
+        let parsed = CliArgs::parse(args).expect("verbosity options should parse");
+        assert_eq!(parsed.verbosity, Verbosity::Vvv);
+    }
+
+    #[test]
+    fn no_options_defaults_to_quiet() {
+        let args = vec!["nqptp-rs".to_string()];
+        let parsed = CliArgs::parse(args).expect("empty options should parse");
+        assert!(!parsed.show_help);
+        assert!(!parsed.show_version);
+        assert_eq!(parsed.verbosity, Verbosity::Quiet);
     }
 }

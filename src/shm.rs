@@ -79,6 +79,10 @@ fn shm_leaf_name(interface_name: &str) -> Result<&str, ShmError> {
     Ok(leaf)
 }
 
+fn canonical_interface_name(interface_name: &str) -> Result<String, ShmError> {
+    Ok(format!("/{}", shm_leaf_name(interface_name)?))
+}
+
 pub fn shm_backing_path(interface_name: &str) -> Result<PathBuf, ShmError> {
     Ok(shm_base_directory().join(shm_leaf_name(interface_name)?))
 }
@@ -139,7 +143,8 @@ impl ShmMappedSegment {
         interface_name: &str,
         base_directory: &Path,
     ) -> Result<Self, ShmError> {
-        let path = shm_backing_path_in_directory(interface_name, base_directory)?;
+        let canonical_name = canonical_interface_name(interface_name)?;
+        let path = shm_backing_path_in_directory(&canonical_name, base_directory)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -165,7 +170,7 @@ impl ShmMappedSegment {
         };
 
         let mut segment = Self {
-            interface_name: interface_name.to_string(),
+            interface_name: canonical_name,
             path,
             map,
             _file: file,
@@ -195,7 +200,7 @@ impl ShmMappedSegment {
         Ok(())
     }
 
-    pub fn unlink(self) -> Result<(), ShmError> {
+    pub fn unlink(&self) -> Result<(), ShmError> {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -232,33 +237,48 @@ impl ClientShmManager {
         &mut self,
         interface_name: &str,
     ) -> Result<&mut ShmMappedSegment, ShmError> {
-        if !self.segments.contains_key(interface_name) {
-            let segment = ShmMappedSegment::create_or_open(interface_name)?;
-            self.segments.insert(interface_name.to_string(), segment);
+        let canonical_name = canonical_interface_name(interface_name)?;
+        if !self.segments.contains_key(&canonical_name) {
+            let segment = ShmMappedSegment::create_or_open(&canonical_name)?;
+            self.segments.insert(canonical_name.clone(), segment);
         }
         Ok(self
             .segments
-            .get_mut(interface_name)
+            .get_mut(&canonical_name)
             .expect("segment must exist after insertion"))
     }
 
     pub fn remove_client(&mut self, interface_name: &str) -> Result<(), ShmError> {
-        if let Some(segment) = self.segments.remove(interface_name) {
-            segment.unlink()?;
+        let canonical_name = canonical_interface_name(interface_name)?;
+        if let Some(segment) = self.segments.remove(&canonical_name) {
+            if let Err(err) = segment.unlink() {
+                self.segments.insert(canonical_name, segment);
+                return Err(err);
+            }
+            return Ok(());
         }
+        let path = shm_backing_path(&canonical_name)?;
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        };
         Ok(())
     }
 
     pub fn remove_all_clients(&mut self) -> Result<(), ShmError> {
         let drained = std::mem::take(&mut self.segments);
+        let mut failed = HashMap::new();
         let mut first_error: Option<ShmError> = None;
-        for (_, segment) in drained {
-            if let Err(err) = segment.unlink()
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+        for (name, segment) in drained {
+            if let Err(err) = segment.unlink() {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                failed.insert(name, segment);
             }
         }
+        self.segments = failed;
         if let Some(err) = first_error {
             return Err(err);
         }
@@ -399,5 +419,48 @@ mod tests {
             .expect("custom dir write");
         assert_eq!(segment.snapshot().main.master_clock_id, 0xDEAD_BEEF);
         segment.unlink().expect("custom dir unlink");
+    }
+
+    #[test]
+    fn normalizes_interface_name_and_deduplicates_manager_entries() {
+        let mut manager = ClientShmManager::default();
+        manager
+            .create_or_open_client("kitchen")
+            .expect("unprefixed interface name should normalize");
+        manager
+            .create_or_open_client("/kitchen")
+            .expect("prefixed interface name should reuse same segment");
+        assert_eq!(manager.client_count(), 1);
+        assert_eq!(
+            manager
+                .create_or_open_client("/kitchen")
+                .expect("segment should exist")
+                .interface_name(),
+            "/kitchen"
+        );
+        manager.remove_all_clients().expect("cleanup");
+    }
+
+    #[test]
+    fn rejects_invalid_interface_names() {
+        for invalid in ["", "/", "/kitchen/room", "kitchen/room"] {
+            let err = ShmMappedSegment::create_or_open(invalid).expect_err("invalid name");
+            assert!(matches!(err, super::ShmError::InvalidInterfaceName(_)));
+        }
+    }
+
+    #[test]
+    fn remove_client_unlinks_untracked_existing_segment() {
+        let interface = unique_test_interface("untracked-remove");
+        let segment = ShmMappedSegment::create_or_open(&interface).expect("segment create");
+        let path = segment.backing_path().to_path_buf();
+        drop(segment);
+        assert!(path.exists());
+
+        let mut manager = ClientShmManager::default();
+        manager
+            .remove_client(&interface)
+            .expect("remove should unlink untracked file");
+        assert!(!path.exists());
     }
 }

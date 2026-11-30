@@ -60,6 +60,9 @@ impl core::fmt::Display for TimingError {
 impl std::error::Error for TimingError {}
 
 pub fn normalize_correction_field_raw(correction_field_raw: i64) -> i64 {
+    // PTP correctionField is a signed 16.16 fixed-point nanosecond value.
+    // We intentionally truncate toward zero to match integer division behavior
+    // used by the reference implementation.
     correction_field_raw / CORRECTION_SCALE
 }
 
@@ -90,6 +93,7 @@ impl TimingSmoother {
         self.previous_offset_ns = None;
         self.previous_offset_time_ns = None;
         self.previous_reception_time_ns = None;
+        self.previous_grandmaster_identity = None;
         self.mastership_start_time_ns = None;
         self.grandmaster_change_offset_ns = 0;
     }
@@ -114,11 +118,12 @@ impl TimingSmoother {
                 if let Some(previous_smoothed) = self.previous_offset_ns {
                     self.grandmaster_change_offset_ns = previous_smoothed - offset;
                 }
-                self.previous_offset_ns = Some(offset);
-                self.previous_offset_time_ns = self.previous_reception_time_ns;
             } else {
                 self.grandmaster_change_offset_ns = 0;
             }
+            self.mastership_start_time_ns = Some(sample.reception_time_ns);
+            self.previous_offset_ns = None;
+            self.previous_offset_time_ns = None;
         }
 
         let smoothed_offset = if self.previous_offset_time_ns.is_some() {
@@ -154,8 +159,8 @@ impl TimingSmoother {
             PublicationDecision::Publish(ShmStructureSet {
                 master_clock_id: grandmaster_identity,
                 local_time: sample.reception_time_ns,
-                local_to_master_time_offset: smoothed_offset as u64,
-                clock_change_offset: self.grandmaster_change_offset_ns as u64,
+                local_to_master_time_offset: encode_signed_offset_ns(smoothed_offset),
+                clock_change_offset: encode_signed_offset_ns(self.grandmaster_change_offset_ns),
                 master_clock_start_time: self.mastership_start_time_ns.unwrap_or(0),
             })
         } else {
@@ -171,6 +176,10 @@ impl TimingSmoother {
     }
 }
 
+fn encode_signed_offset_ns(offset_ns: i64) -> u64 {
+    u64::from_ne_bytes(offset_ns.to_ne_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -182,6 +191,7 @@ mod tests {
     fn normalizes_correction_field_in_16_16_ns_units() {
         assert_eq!(normalize_correction_field_raw(65_536), 1);
         assert_eq!(normalize_correction_field_raw(-131_072), -2);
+        assert_eq!(normalize_correction_field_raw(-1), 0);
     }
 
     #[test]
@@ -249,7 +259,12 @@ mod tests {
             )
             .expect("second sample should apply");
         assert_eq!(second.offset_ns, 20);
+        assert_eq!(second.smoothed_offset_ns, 20);
         assert_eq!(second.grandmaster_change_offset_ns, 100);
+        let PublicationDecision::Publish(shm) = second.publication else {
+            panic!("active sample should publish");
+        };
+        assert_eq!(shm.master_clock_start_time, 2_000);
     }
 
     #[test]
@@ -282,5 +297,55 @@ mod tests {
             .expect("inactive sample should apply");
         assert_eq!(inactive.smoothed_offset_ns, 45);
         assert!(matches!(inactive.publication, PublicationDecision::Clear));
+    }
+
+    #[test]
+    fn publishes_negative_offsets_with_explicit_twos_complement_encoding() {
+        let mut smoother = TimingSmoother::new();
+        let update = smoother
+            .apply(
+                TimingSample {
+                    reception_time_ns: 1_000,
+                    corrected_precise_origin_time_ns: 900,
+                },
+                0x1234,
+                true,
+            )
+            .expect("sample should apply");
+        let PublicationDecision::Publish(shm) = update.publication else {
+            panic!("active sample should publish");
+        };
+        assert_eq!(
+            shm.local_to_master_time_offset,
+            u64::from_ne_bytes((-100_i64).to_ne_bytes())
+        );
+    }
+
+    #[test]
+    fn reset_clears_grandmaster_identity_and_offsets() {
+        let mut smoother = TimingSmoother::new();
+        let _ = smoother
+            .apply(
+                TimingSample {
+                    reception_time_ns: 1_000,
+                    corrected_precise_origin_time_ns: 1_120,
+                },
+                0xAAAA,
+                true,
+            )
+            .expect("first sample should apply");
+        smoother.reset();
+        let after_reset = smoother
+            .apply(
+                TimingSample {
+                    reception_time_ns: 2_000,
+                    corrected_precise_origin_time_ns: 1_950,
+                },
+                0xBBBB,
+                true,
+            )
+            .expect("sample after reset should apply");
+        assert_eq!(after_reset.grandmaster_change_offset_ns, 0);
+        assert_eq!(after_reset.smoothed_offset_ns, -50);
     }
 }

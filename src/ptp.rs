@@ -90,6 +90,9 @@ pub enum PtpParseError {
     InvalidTimestampNanoseconds {
         nanos: u32,
     },
+    TimestampSecondsOverflow {
+        seconds: u64,
+    },
     UnsupportedMessageType {
         kind: PtpMessageKind,
     },
@@ -116,6 +119,12 @@ impl core::fmt::Display for PtpParseError {
             ),
             Self::InvalidTimestampNanoseconds { nanos } => {
                 write!(f, "invalid PTP timestamp nanoseconds field: {nanos}")
+            }
+            Self::TimestampSecondsOverflow { seconds } => {
+                write!(
+                    f,
+                    "PTP timestamp seconds overflow after ns conversion: {seconds}"
+                )
             }
             Self::UnsupportedMessageType { kind } => {
                 write!(f, "unsupported PTP message type: {:?}", kind)
@@ -265,6 +274,7 @@ impl From<PtpParseError> for PtpIngressError {
 struct PendingSyncKey {
     sender_ip: IpAddr,
     source_clock_identity: u64,
+    source_port_id: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +305,7 @@ impl PtpIngressRouter {
                 let key = PendingSyncKey {
                     sender_ip,
                     source_clock_identity: sync.header.source_clock_identity,
+                    source_port_id: sync.header.source_port_id,
                 };
                 let insert_order = self.next_insert_order;
                 self.next_insert_order = self.next_insert_order.wrapping_add(1);
@@ -315,8 +326,9 @@ impl PtpIngressRouter {
                 let key = PendingSyncKey {
                     sender_ip,
                     source_clock_identity: follow_up.header.source_clock_identity,
+                    source_port_id: follow_up.header.source_port_id,
                 };
-                let Some(sync) = self.pending_syncs.get(&key).copied() else {
+                let Some(sync) = self.pending_syncs.remove(&key) else {
                     return Err(PtpIngressError::FollowUpWithoutMatchingSync {
                         sender_ip,
                         source_clock_identity: follow_up.header.source_clock_identity,
@@ -371,7 +383,18 @@ impl PtpIngressRouter {
 }
 
 fn parse_header(packet: &[u8]) -> Result<PtpHeader, PtpParseError> {
-    ensure_minimum_len(packet, PtpMessageKind::Other(0), PTP_COMMON_HEADER_LEN)?;
+    if packet.len() < PTP_COMMON_HEADER_LEN {
+        let kind = packet
+            .first()
+            .copied()
+            .map(PtpMessageKind::from_transport_specific_and_message_id)
+            .unwrap_or(PtpMessageKind::Other(0));
+        return Err(PtpParseError::TruncatedPacket {
+            kind,
+            expected_at_least: PTP_COMMON_HEADER_LEN,
+            actual: packet.len(),
+        });
+    }
     let kind = PtpMessageKind::from_transport_specific_and_message_id(packet[0]);
     let message_length = u16::from_be_bytes([packet[2], packet[3]]);
     if usize::from(message_length) < PTP_COMMON_HEADER_LEN {
@@ -406,7 +429,12 @@ fn parse_ptp_timestamp_ns(bytes: &[u8]) -> Result<u64, PtpParseError> {
     if nanos >= 1_000_000_000 {
         return Err(PtpParseError::InvalidTimestampNanoseconds { nanos });
     }
-    Ok(seconds.saturating_mul(1_000_000_000) + u64::from(nanos))
+    let seconds_ns = seconds
+        .checked_mul(1_000_000_000)
+        .ok_or(PtpParseError::TimestampSecondsOverflow { seconds })?;
+    seconds_ns
+        .checked_add(u64::from(nanos))
+        .ok_or(PtpParseError::TimestampSecondsOverflow { seconds })
 }
 
 fn ensure_minimum_len(
@@ -454,30 +482,82 @@ mod tests {
         message_len: u16,
         sequence_id: u16,
         correction_raw: i64,
+        source_clock_identity: u64,
+        source_port_id: u16,
     ) -> [u8; PTP_COMMON_HEADER_LEN] {
         let mut header = [0u8; PTP_COMMON_HEADER_LEN];
         header[0] = kind_nibble;
         header[1] = 0x02;
         header[2..4].copy_from_slice(&message_len.to_be_bytes());
         header[8..16].copy_from_slice(&correction_raw.to_be_bytes());
-        header[20..28].copy_from_slice(&0x0102_0304_0506_0708_u64.to_be_bytes());
-        header[28..30].copy_from_slice(&1u16.to_be_bytes());
+        header[20..28].copy_from_slice(&source_clock_identity.to_be_bytes());
+        header[28..30].copy_from_slice(&source_port_id.to_be_bytes());
         header[30..32].copy_from_slice(&sequence_id.to_be_bytes());
         header
     }
 
     fn make_sync(sequence_id: u16, correction_raw: i64, seconds: u64, nanos: u32) -> Vec<u8> {
+        make_sync_with_source(
+            sequence_id,
+            correction_raw,
+            seconds,
+            nanos,
+            0x0102_0304_0506_0708_u64,
+            1,
+        )
+    }
+
+    fn make_sync_with_source(
+        sequence_id: u16,
+        correction_raw: i64,
+        seconds: u64,
+        nanos: u32,
+        source_clock_identity: u64,
+        source_port_id: u16,
+    ) -> Vec<u8> {
         let message_len = (PTP_COMMON_HEADER_LEN + 10) as u16;
         let mut packet = Vec::with_capacity(message_len as usize);
-        packet.extend_from_slice(&make_header(0x10, message_len, sequence_id, correction_raw));
+        packet.extend_from_slice(&make_header(
+            0x10,
+            message_len,
+            sequence_id,
+            correction_raw,
+            source_clock_identity,
+            source_port_id,
+        ));
         packet.extend_from_slice(&encode_timestamp(seconds, nanos));
         packet
     }
 
     fn make_follow_up(sequence_id: u16, correction_raw: i64, seconds: u64, nanos: u32) -> Vec<u8> {
+        make_follow_up_with_source(
+            sequence_id,
+            correction_raw,
+            seconds,
+            nanos,
+            0x0102_0304_0506_0708_u64,
+            1,
+        )
+    }
+
+    fn make_follow_up_with_source(
+        sequence_id: u16,
+        correction_raw: i64,
+        seconds: u64,
+        nanos: u32,
+        source_clock_identity: u64,
+        source_port_id: u16,
+    ) -> Vec<u8> {
         let message_len = (PTP_COMMON_HEADER_LEN + 10) as u16;
         let mut packet = Vec::with_capacity(message_len as usize);
-        packet.extend_from_slice(&make_header(0x18, message_len, sequence_id, correction_raw));
+        packet.extend_from_slice(&make_header(
+            0x18,
+            message_len,
+            sequence_id,
+            correction_raw,
+            source_clock_identity,
+            source_port_id,
+        ));
         packet.extend_from_slice(&encode_timestamp(seconds, nanos));
         packet
     }
@@ -485,7 +565,14 @@ mod tests {
     fn make_announce() -> Vec<u8> {
         let message_len = (PTP_COMMON_HEADER_LEN + 30) as u16;
         let mut packet = Vec::with_capacity(message_len as usize);
-        packet.extend_from_slice(&make_header(0x1b, message_len, 9, 0));
+        packet.extend_from_slice(&make_header(
+            0x1b,
+            message_len,
+            9,
+            0,
+            0x0102_0304_0506_0708_u64,
+            1,
+        ));
         packet.extend_from_slice(&[0; 13]);
         packet.push(248);
         packet.extend_from_slice(&0x1122_3344_u32.to_be_bytes());
@@ -536,6 +623,53 @@ mod tests {
     }
 
     #[test]
+    fn rejects_declared_length_too_small() {
+        let mut packet = make_sync(1, 0, 0, 0);
+        packet[2..4].copy_from_slice(&33u16.to_be_bytes());
+        let err = parse_ptp_message(&packet).expect_err("declared length should be rejected");
+        assert!(matches!(
+            err,
+            super::PtpParseError::DeclaredLengthTooSmall { declared: 33 }
+        ));
+    }
+
+    #[test]
+    fn rejects_declared_length_exceeding_packet() {
+        let mut packet = make_sync(1, 0, 0, 0);
+        packet[2..4].copy_from_slice(&128u16.to_be_bytes());
+        let err = parse_ptp_message(&packet).expect_err("oversized declared length should fail");
+        assert!(matches!(
+            err,
+            super::PtpParseError::DeclaredLengthExceedsPacket {
+                declared: 128,
+                actual
+            } if actual == packet.len()
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_timestamp_nanoseconds() {
+        let packet = make_follow_up(1, 0, 0, 1_000_000_000);
+        let err = parse_ptp_message(&packet).expect_err("invalid nanos should fail");
+        assert!(matches!(
+            err,
+            super::PtpParseError::InvalidTimestampNanoseconds {
+                nanos: 1_000_000_000
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_timestamp_seconds_overflow() {
+        let packet = make_follow_up(1, 0, u64::MAX, 0);
+        let err = parse_ptp_message(&packet).expect_err("overflow seconds should fail");
+        assert!(matches!(
+            err,
+            super::PtpParseError::TimestampSecondsOverflow { .. }
+        ));
+    }
+
+    #[test]
     fn derives_offset_data_only_when_sender_and_sequence_match() {
         let mut router = PtpIngressRouter::default();
         let sender_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22));
@@ -576,6 +710,76 @@ mod tests {
             PtpIngressError::FollowUpWithoutMatchingSync {
                 sequence_id: 99,
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn consumes_sync_after_successful_follow_up() {
+        let mut router = PtpIngressRouter::default();
+        let sender_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22));
+        let sync = make_sync(7, 0, 1, 0);
+        let follow_up = make_follow_up(7, 0, 2, 0);
+
+        router
+            .ingest_packet(sender_ip, &sync, 10)
+            .expect("sync ingest should succeed");
+        assert!(matches!(
+            router
+                .ingest_packet(sender_ip, &follow_up, 11)
+                .expect("first follow_up should succeed"),
+            PtpIngressEvent::OffsetDerivable(_)
+        ));
+        let err = router
+            .ingest_packet(sender_ip, &follow_up, 12)
+            .expect_err("replayed follow_up should fail after sync consumption");
+        assert!(matches!(
+            err,
+            PtpIngressError::FollowUpWithoutMatchingSync { .. }
+        ));
+    }
+
+    #[test]
+    fn derives_offset_data_only_when_source_port_matches() {
+        let mut router = PtpIngressRouter::default();
+        let sender_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22));
+        let sync = make_sync_with_source(42, 0, 100, 0, 0x0102_0304_0506_0708, 1);
+        let follow_up_wrong_port =
+            make_follow_up_with_source(42, 0, 120, 10, 0x0102_0304_0506_0708, 2);
+
+        router
+            .ingest_packet(sender_ip, &sync, 1_000_000)
+            .expect("sync ingest should succeed");
+        let err = router
+            .ingest_packet(sender_ip, &follow_up_wrong_port, 1_000_200)
+            .expect_err("mismatched source port should fail");
+        assert!(matches!(
+            err,
+            PtpIngressError::FollowUpWithoutMatchingSync {
+                sequence_id: 42,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reports_corrected_origin_overflow() {
+        let mut router = PtpIngressRouter::default();
+        let sender_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 22));
+        let sync = make_sync(11, -65_536, 100, 0);
+        let follow_up = make_follow_up(11, 0, 0, 0);
+
+        router
+            .ingest_packet(sender_ip, &sync, 1_000_000)
+            .expect("sync ingest should succeed");
+        let err = router
+            .ingest_packet(sender_ip, &follow_up, 1_000_200)
+            .expect_err("corrected origin underflow should fail");
+        assert!(matches!(
+            err,
+            PtpIngressError::CorrectedOriginOverflow {
+                precise_origin_timestamp_ns: 0,
+                correction_ns: -1
             }
         ));
     }

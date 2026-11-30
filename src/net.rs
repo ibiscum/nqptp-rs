@@ -2,6 +2,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 
+use crate::shm::NQPTP_CONTROL_PORT;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IpFamily {
     V4,
@@ -21,7 +23,7 @@ impl PtpPort {
         match self {
             Self::Event => 319,
             Self::General => 320,
-            Self::Control => 9000,
+            Self::Control => NQPTP_CONTROL_PORT,
             Self::Custom(port) => port,
         }
     }
@@ -38,12 +40,17 @@ pub struct OpenSocketConfig {
 pub struct BoundSocket {
     pub family: IpFamily,
     pub port: PtpPort,
+    pub bind_addr: SocketAddr,
     pub socket: UdpSocket,
 }
 
 #[derive(Debug)]
 pub enum NetError {
     AddressResolution {
+        config: OpenSocketConfig,
+        source: io::Error,
+    },
+    AddressFamilyMismatch {
         config: OpenSocketConfig,
     },
     BindSocket {
@@ -63,9 +70,14 @@ pub enum NetError {
 impl core::fmt::Display for NetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::AddressResolution { config } => write!(
+            Self::AddressResolution { config, source } => write!(
                 f,
-                "unable to resolve bind address for {:?}:{:?}",
+                "unable to resolve bind address for {:?}:{:?}: {source}",
+                config.family, config.port
+            ),
+            Self::AddressFamilyMismatch { config } => write!(
+                f,
+                "resolved addresses do not match requested family for {:?}:{:?}",
                 config.family, config.port
             ),
             Self::BindSocket { bind_addr, source } => {
@@ -138,6 +150,7 @@ pub fn bind_nonblocking_udp_sockets(
         sockets.push(BoundSocket {
             family: config.family,
             port: config.port,
+            bind_addr,
             socket,
         });
     }
@@ -153,15 +166,16 @@ where
     F: FnMut(&BoundSocket, SocketAddr, &[u8]),
 {
     for socket in sockets {
-        let bind_addr = socket
-            .socket
-            .local_addr()
-            .expect("local_addr should be available on bound socket");
         loop {
             match socket.socket.recv_from(buffer) {
                 Ok((size, sender)) => on_datagram(socket, sender, &buffer[..size]),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
-                Err(source) => return Err(NetError::Receive { bind_addr, source }),
+                Err(source) => {
+                    return Err(NetError::Receive {
+                        bind_addr: socket.bind_addr,
+                        source,
+                    });
+                }
             }
         }
     }
@@ -171,12 +185,12 @@ where
 fn resolve_bind_addr(config: &OpenSocketConfig) -> Result<SocketAddr, NetError> {
     let port = config.port.as_u16();
     if let Some(host) = &config.host {
-        let addrs =
-            (host.as_str(), port)
-                .to_socket_addrs()
-                .map_err(|_| NetError::AddressResolution {
-                    config: config.clone(),
-                })?;
+        let addrs = (host.as_str(), port).to_socket_addrs().map_err(|source| {
+            NetError::AddressResolution {
+                config: config.clone(),
+                source,
+            }
+        })?;
         for addr in addrs {
             match (config.family, addr.ip()) {
                 (IpFamily::V4, IpAddr::V4(_)) => return Ok(addr),
@@ -184,7 +198,7 @@ fn resolve_bind_addr(config: &OpenSocketConfig) -> Result<SocketAddr, NetError> 
                 _ => {}
             }
         }
-        return Err(NetError::AddressResolution {
+        return Err(NetError::AddressFamilyMismatch {
             config: config.clone(),
         });
     }
@@ -291,5 +305,27 @@ mod tests {
         .expect_err("second bind on occupied port should fail");
 
         assert!(matches!(err, super::NetError::BindSocket { .. }));
+    }
+
+    #[test]
+    fn reports_address_resolution_error_for_unknown_host() {
+        let err = bind_nonblocking_udp_sockets(&[OpenSocketConfig {
+            family: IpFamily::V4,
+            host: Some("no-such-host.invalid".to_string()),
+            port: PtpPort::Custom(0),
+        }])
+        .expect_err("unknown host should fail resolution");
+        assert!(matches!(err, super::NetError::AddressResolution { .. }));
+    }
+
+    #[test]
+    fn reports_address_family_mismatch_for_host() {
+        let err = bind_nonblocking_udp_sockets(&[OpenSocketConfig {
+            family: IpFamily::V6,
+            host: Some("127.0.0.1".to_string()),
+            port: PtpPort::Custom(0),
+        }])
+        .expect_err("IPv4-only host should not resolve for IPv6 family");
+        assert!(matches!(err, super::NetError::AddressFamilyMismatch { .. }));
     }
 }

@@ -763,11 +763,13 @@ mod tests {
             BoundSocket {
                 family: IpFamily::V4,
                 port: PtpPort::Control,
+                bind_addr: control_addr,
                 socket: control,
             },
             BoundSocket {
                 family: IpFamily::V4,
                 port: PtpPort::General,
+                bind_addr: ptp_addr,
                 socket: ptp,
             },
         ];
@@ -848,9 +850,11 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(1)))
             .expect("timeout");
         let sender = UdpSocket::bind("127.0.0.1:0").expect("sender");
+        let sender_addr = sender.local_addr().expect("sender address");
         let sockets = [BoundSocket {
             family: IpFamily::V4,
             port: PtpPort::General,
+            bind_addr: sender_addr,
             socket: sender,
         }];
         let packet = super::wakeup_announce(0x1234, 17, 18);
