@@ -2,7 +2,7 @@
 
 `nqptp-rs` uses [Semantic Versioning](https://semver.org/) for crate releases.
 
-Current crate version: `0.1.0`.
+Current crate version: `0.6.0`.
 
 ## Version format
 

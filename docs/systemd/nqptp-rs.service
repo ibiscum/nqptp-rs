@@ -1,0 +1,36 @@
+[Unit]
+Description=nqptp-rs PTP daemon
+Documentation=https://github.com/ibiscum/nqptp-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nqptp
+Group=nqptp
+
+# Bind to privileged PTP UDP ports (319/320) without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+
+EnvironmentFile=-/etc/default/nqptp-rs
+ExecStart=/usr/local/sbin/nqptp-rs $NQPTP_ARGS
+Restart=on-failure
+RestartSec=2s
+
+# Baseline hardening suitable for a network daemon.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

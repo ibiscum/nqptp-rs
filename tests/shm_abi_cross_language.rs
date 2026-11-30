@@ -64,10 +64,7 @@ fn compile_c_binary(compiler: &str, source_path: &Path, prefix: &str) -> PathBuf
 
 #[test]
 fn rust_and_c_share_shm_layout_and_values() {
-    let Some(compiler) = c_compiler() else {
-        eprintln!("no C compiler available; skipping cross-language ABI test");
-        return;
-    };
+    let compiler = c_compiler().expect("a C compiler is required for the cross-language ABI test");
 
     let c_reader_source = r#"
         #include <stdint.h>

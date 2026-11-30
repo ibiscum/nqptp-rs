@@ -3,6 +3,8 @@
 Issue tracked: [#8](https://github.com/ibiscum/nqptp-rs/issues/8)
 
 This repository now includes a concrete regression harness in `tests/regression_harness.rs`.
+For detailed unit-test instructions and a manual isolated executable smoke test,
+see [Testing the daemon](./testing.md).
 
 ## What is covered
 
@@ -26,6 +28,15 @@ The harness and unit tests together validate:
 - parsing of `T/B/E/P` messages
 - malformed frame rejection (`unknown command`, unexpected args)
 - expected state transitions for `T`, `B`, and `E`
+
+### 4) UDP runtime and timing coverage
+
+- UDP control and PTP datagrams are dispatched through a runtime cycle, with
+  independent client SHM publication and clearing.
+- Announce, Sync, and Follow_Up processing use the announced grandmaster.
+- Timing replay, bounded pending-Sync storage, IPv4/IPv6 binding and wake-up
+  Announce transmission are covered by unit or regression tests.
+- The cross-language ABI test requires a C compiler and fails if none is available.
 
 ## Supporting code added
 

@@ -1,0 +1,39 @@
+services:
+  systemd-test:
+    platform: linux/arm64
+    build:
+      context: .
+    privileged: true
+    cgroup: private
+    network_mode: none
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    stop_signal: SIGRTMIN+3
+    stop_grace_period: 20s
+    volumes:
+      - type: bind
+        source: ${NQPTP_BINARY:?Set NQPTP_BINARY to the absolute path of the compiled ARM64 binary}
+        target: /usr/local/sbin/nqptp-rs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../nqptp-rs.service
+        target: /etc/systemd/system/nqptp-rs.service
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./nqptp-rs.env
+        target: /etc/default/nqptp-rs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./verify.sh
+        target: /usr/local/libexec/nqptp-rs-verify
+        read_only: true
+        bind:
+          create_host_path: false

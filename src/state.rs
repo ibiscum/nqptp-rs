@@ -1,10 +1,14 @@
 use crate::control::{ControlCommand, ControlMessage};
+use crate::ptp::PtpAnnounceMessage;
 use std::collections::HashMap;
 use std::net::IpAddr;
 
 pub const MAX_CLOCKS: usize = 64;
 pub const MAX_CLIENTS: usize = 16;
 pub const MAX_CLIENT_INTERFACE_NAME_LEN: usize = 63;
+pub const SILENT_CLOCK_ANNOUNCE_THRESHOLD: u32 = 3;
+pub const MAX_WAKEUP_RETRIES: u8 = 3;
+pub const WAKEUP_RETRY_INTERVAL_NS: u64 = 1_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
@@ -38,6 +42,11 @@ pub struct ClockSource {
     pub follow_up_number: u32,
     pub announcements_without_followups: u32,
     pub clock_id: u64,
+    pub grandmaster_identity: Option<u64>,
+    pub grandmaster_priority_1: u8,
+    pub grandmaster_priority_2: u8,
+    pub wakeup_retry_count: u8,
+    pub last_wakeup_attempt_time_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +61,15 @@ pub struct ClientState {
 #[derive(Debug, Default)]
 pub struct DaemonState {
     clients: HashMap<String, ClientState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeUpSequenceRequest {
+    pub shm_interface_name: String,
+    pub peer_ip: IpAddr,
+    pub attempt: u8,
+    pub priority_1: u8,
+    pub priority_2: u8,
 }
 
 impl DaemonState {
@@ -106,6 +124,30 @@ impl DaemonState {
         self.clients.len()
     }
 
+    pub fn client_interfaces_for_peer(&self, peer_ip: IpAddr) -> Vec<String> {
+        self.clients
+            .values()
+            .filter(|client| client.clock_sources.iter().any(|clock| clock.ip == peer_ip))
+            .map(|client| client.shm_interface_name.clone())
+            .collect()
+    }
+
+    pub fn client_clock_is_active(&self, shm_interface_name: &str) -> Option<bool> {
+        self.clients
+            .get(shm_interface_name)
+            .map(|client| client.clock_is_active)
+    }
+
+    pub fn take_reset_clock_smoothing(
+        &mut self,
+        shm_interface_name: &str,
+    ) -> Result<bool, StateError> {
+        let client = self.upsert_client(shm_interface_name.to_string())?;
+        let should_reset = client.reset_clock_smoothing;
+        client.reset_clock_smoothing = false;
+        Ok(should_reset)
+    }
+
     pub fn apply_control_message(
         &mut self,
         message: &ControlMessage,
@@ -145,6 +187,11 @@ impl DaemonState {
                             follow_up_number: 0,
                             announcements_without_followups: 0,
                             clock_id: 0,
+                            grandmaster_identity: None,
+                            grandmaster_priority_1: 0,
+                            grandmaster_priority_2: 0,
+                            wakeup_retry_count: 0,
+                            last_wakeup_attempt_time_ns: 0,
                         });
                     }
                 }
@@ -158,13 +205,131 @@ impl DaemonState {
         }
         Ok(())
     }
+
+    pub fn record_announce(
+        &mut self,
+        shm_interface_name: &str,
+        peer_ip: IpAddr,
+        clock_id: u64,
+    ) -> Result<(), StateError> {
+        let client = self.upsert_client(shm_interface_name.to_string())?;
+        if let Some(clock) = client
+            .clock_sources
+            .iter_mut()
+            .find(|clock| clock.ip == peer_ip)
+        {
+            clock.clock_id = clock_id;
+            clock.announcements_without_followups =
+                clock.announcements_without_followups.saturating_add(1);
+            return Ok(());
+        }
+
+        if client.clock_sources.len() >= MAX_CLOCKS {
+            return Ok(());
+        }
+
+        client.clock_sources.push(ClockSource {
+            ip: peer_ip,
+            follow_up_number: 0,
+            announcements_without_followups: 1,
+            clock_id,
+            grandmaster_identity: None,
+            grandmaster_priority_1: 0,
+            grandmaster_priority_2: 0,
+            wakeup_retry_count: 0,
+            last_wakeup_attempt_time_ns: 0,
+        });
+        Ok(())
+    }
+
+    pub fn record_ptp_announce(
+        &mut self,
+        shm_interface_name: &str,
+        peer_ip: IpAddr,
+        announce: &PtpAnnounceMessage,
+    ) -> Result<(), StateError> {
+        self.record_announce(
+            shm_interface_name,
+            peer_ip,
+            announce.header.source_clock_identity,
+        )?;
+        if let Some(clock) = self.clients.get_mut(shm_interface_name).and_then(|client| {
+            client
+                .clock_sources
+                .iter_mut()
+                .find(|clock| clock.ip == peer_ip)
+        }) {
+            clock.grandmaster_identity = Some(announce.grandmaster_identity);
+            clock.grandmaster_priority_1 = announce.grandmaster_priority_1;
+            clock.grandmaster_priority_2 = announce.grandmaster_priority_2;
+        }
+        Ok(())
+    }
+
+    pub fn record_follow_up(
+        &mut self,
+        shm_interface_name: &str,
+        peer_ip: IpAddr,
+    ) -> Result<(), StateError> {
+        let client = self.upsert_client(shm_interface_name.to_string())?;
+        let Some(clock) = client
+            .clock_sources
+            .iter_mut()
+            .find(|clock| clock.ip == peer_ip)
+        else {
+            return Ok(());
+        };
+        clock.follow_up_number = clock.follow_up_number.saturating_add(1);
+        clock.announcements_without_followups = 0;
+        clock.wakeup_retry_count = 0;
+        clock.last_wakeup_attempt_time_ns = 0;
+        Ok(())
+    }
+
+    pub fn scan_silent_clocks_and_schedule_wakeups(
+        &mut self,
+        scan_time_ns: u64,
+    ) -> Vec<WakeUpSequenceRequest> {
+        let mut requests = Vec::new();
+        for client in self.clients.values_mut() {
+            for clock in &mut client.clock_sources {
+                if clock.announcements_without_followups < SILENT_CLOCK_ANNOUNCE_THRESHOLD {
+                    continue;
+                }
+                if clock.wakeup_retry_count >= MAX_WAKEUP_RETRIES {
+                    continue;
+                }
+                let retry_due = clock.last_wakeup_attempt_time_ns == 0
+                    || scan_time_ns.saturating_sub(clock.last_wakeup_attempt_time_ns)
+                        >= WAKEUP_RETRY_INTERVAL_NS;
+                if !retry_due {
+                    continue;
+                }
+
+                clock.wakeup_retry_count = clock.wakeup_retry_count.saturating_add(1);
+                clock.last_wakeup_attempt_time_ns = scan_time_ns;
+                requests.push(WakeUpSequenceRequest {
+                    shm_interface_name: client.shm_interface_name.clone(),
+                    peer_ip: clock.ip,
+                    attempt: clock.wakeup_retry_count,
+                    priority_1: clock.grandmaster_priority_1,
+                    priority_2: clock.grandmaster_priority_2,
+                });
+            }
+        }
+        requests
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::control::{ControlCommand, ControlMessage};
 
-    use super::{DaemonState, MAX_CLIENTS, MAX_CLOCKS, StateError};
+    use super::{
+        DaemonState, MAX_CLIENTS, MAX_CLOCKS, MAX_WAKEUP_RETRIES, SILENT_CLOCK_ANNOUNCE_THRESHOLD,
+        StateError, WAKEUP_RETRY_INTERVAL_NS,
+    };
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn begin_sets_active_and_requests_smoothing_reset_when_clock_unknown() {
@@ -273,6 +438,105 @@ mod tests {
                 .clock_sources
                 .len(),
             MAX_CLOCKS
+        );
+    }
+
+    #[test]
+    fn schedules_wakeup_sequence_for_silent_clocks_with_bounded_retries() {
+        let mut state = DaemonState::default();
+        let client = "/kitchen";
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55));
+        for _ in 0..SILENT_CLOCK_ANNOUNCE_THRESHOLD {
+            state
+                .record_announce(client, peer, 0x1122)
+                .expect("announce should apply");
+        }
+
+        let first = state.scan_silent_clocks_and_schedule_wakeups(1_000_000_000);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].attempt, 1);
+
+        let immediate = state.scan_silent_clocks_and_schedule_wakeups(1_000_000_100);
+        assert!(immediate.is_empty());
+
+        let mut now = 1_000_000_000;
+        for expected_attempt in 2..=MAX_WAKEUP_RETRIES {
+            now += WAKEUP_RETRY_INTERVAL_NS;
+            let scheduled = state.scan_silent_clocks_and_schedule_wakeups(now);
+            assert_eq!(scheduled.len(), 1);
+            assert_eq!(scheduled[0].attempt, expected_attempt);
+        }
+
+        let exhausted =
+            state.scan_silent_clocks_and_schedule_wakeups(now + WAKEUP_RETRY_INTERVAL_NS);
+        assert!(exhausted.is_empty());
+    }
+
+    #[test]
+    fn follow_up_resets_silence_and_retry_state() {
+        let mut state = DaemonState::default();
+        let client = "/kitchen";
+        let peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 60));
+        for _ in 0..SILENT_CLOCK_ANNOUNCE_THRESHOLD {
+            state
+                .record_announce(client, peer, 0x2233)
+                .expect("announce should apply");
+        }
+        assert_eq!(
+            state.scan_silent_clocks_and_schedule_wakeups(2_000).len(),
+            1
+        );
+
+        state
+            .record_follow_up(client, peer)
+            .expect("follow_up should apply");
+        assert!(
+            state
+                .scan_silent_clocks_and_schedule_wakeups(2_000 + WAKEUP_RETRY_INTERVAL_NS)
+                .is_empty()
+        );
+        let clock = &state.client(client).expect("client exists").clock_sources[0];
+        assert_eq!(clock.announcements_without_followups, 0);
+        assert_eq!(clock.wakeup_retry_count, 0);
+    }
+
+    #[test]
+    fn peer_lookup_and_smoothing_reset_helpers_work() {
+        let mut state = DaemonState::default();
+        state
+            .apply_control_message(
+                &ControlMessage {
+                    shm_interface_name: "/kitchen".to_string(),
+                    command: ControlCommand::Timing {
+                        peers: vec!["192.168.1.10".to_string()],
+                    },
+                },
+                100,
+            )
+            .expect("kitchen timing should apply");
+        state
+            .apply_control_message(
+                &ControlMessage {
+                    shm_interface_name: "/kitchen".to_string(),
+                    command: ControlCommand::Begin,
+                },
+                10_000_000_000,
+            )
+            .expect("kitchen begin should apply");
+
+        let matches = state.client_interfaces_for_peer(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(matches, vec!["/kitchen".to_string()]);
+        assert_eq!(state.client_clock_is_active("/kitchen"), Some(true));
+
+        assert!(
+            state
+                .take_reset_clock_smoothing("/kitchen")
+                .expect("smoothing reset should be readable")
+        );
+        assert!(
+            !state
+                .take_reset_clock_smoothing("/kitchen")
+                .expect("smoothing reset should clear after read")
         );
     }
 }

@@ -1,7 +1,8 @@
 use crate::daemon::DaemonError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Verbosity {
+    #[default]
     Quiet,
     V,
     Vv,
