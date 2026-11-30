@@ -7,6 +7,7 @@ use crate::net::{
 use crate::ptp::{OffsetDerivationSample, PtpIngressEvent, PtpIngressRouter};
 use crate::shm::{ClientShmManager, ShmError, ShmStructure};
 use crate::state::{DaemonState, StateError, WakeUpSequenceRequest};
+use crate::systemd_notify::SystemdNotifier;
 use crate::timing::{PublicationDecision, TimingError, TimingSample, TimingSmoother};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -396,6 +397,7 @@ pub fn run() -> Result<(), DaemonError> {
     install_shutdown_signal_handlers()?;
     let args: Vec<String> = std::env::args().collect();
     let parsed = CliArgs::parse(args.clone())?;
+    let notifier = SystemdNotifier::from_env();
     if run_with_args(args, shutdown_requested())? != RunOutcome::Started {
         return Ok(());
     }
@@ -405,6 +407,8 @@ pub fn run() -> Result<(), DaemonError> {
     let mut buffer = [0u8; 65536];
     let mut pending_wakeups = Vec::new();
     let mut local_clock_id = None;
+    notifier.notify_ready()?;
+    notifier.notify_status("nqptp-rs running")?;
     if parsed.verbosity != Verbosity::Quiet {
         eprintln!("nqptp-rs: listening on {} UDP sockets", sockets.len());
     }
@@ -452,10 +456,12 @@ pub fn run() -> Result<(), DaemonError> {
                     i += 1;
                 }
             }
+            notifier.notify_watchdog()?;
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(())
     })();
+    let _ = notifier.notify_stopping();
     let cleanup = runtime.shutdown();
     if let Err(err) = result {
         if let Err(cleanup_err) = cleanup {

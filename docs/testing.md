@@ -278,3 +278,18 @@ The journal is temporary and disappears with the container; `down` leaves the
 built image. This test has no external network and does not verify a real PTP
 peer, timing accuracy, or all host systemd security behavior. For detailed
 security notes and test checks, see the [container guide](./systemd/container/README.md).
+
+## 4. Design and testability notes
+
+- `src/main.rs` is intentionally thin and delegates to [run](/opt/data/nqptp-rs/src/daemon.rs:396).
+- Runtime logic lives in library modules under [src/](/opt/data/nqptp-rs/src), so most behavior is testable with `cargo test` without requiring systemd.
+- `systemd` notifications are isolated behind [SystemdNotifier](/opt/data/nqptp-rs/src/systemd_notify.rs:4).
+  - If `NOTIFY_SOCKET` is not set, notifications no-op.
+  - If it is set, runtime publishes `READY=1`, `STATUS=...`, periodic `WATCHDOG=1`, and `STOPPING=1`.
+  - Notification transport is unit-tested with a temporary Unix datagram socket.
+
+### Planned enhancements
+
+- Add integration tests for binary-level notify protocol using `env!("CARGO_BIN_EXE_nqptp-rs")` plus a temporary `NOTIFY_SOCKET`.
+- Evaluate socket-activation coverage (`LISTEN_FDS`/`LISTEN_PID`) when/if activation support is implemented.
+- Add `systemd-analyze verify` checks in CI for the unit file.

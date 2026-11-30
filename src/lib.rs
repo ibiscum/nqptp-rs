@@ -5,4 +5,5 @@ pub mod net;
 pub mod ptp;
 pub mod shm;
 pub mod state;
+pub mod systemd_notify;
 pub mod timing;
