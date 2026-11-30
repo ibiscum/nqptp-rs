@@ -6,10 +6,10 @@
 - [x] Add baseline CI commands (`cargo fmt --check`, `cargo clippy`, `cargo test`, `cargo check`).
 
 ## Milestone 1 — Control Plane and Client Isolation
-- [ ] Implement control packet parser for `<smi> <command> [args]`.
-- [ ] Implement command handling for `B`, `E`, `P`, `T`.
-- [ ] Implement per-client state lifecycle keyed by shared memory interface name.
-- [ ] Ensure one client’s `T` cannot clear another client’s state.
+- [x] Implement control packet parser for `<smi> <command> [args]`.
+- [x] Implement command handling for `B`, `E`, `P`, `T`.
+- [x] Implement per-client state lifecycle keyed by shared memory interface name.
+- [x] Ensure one client’s `T` cannot clear another client’s state.
 
 ## Milestone 2 — Shared Memory ABI
 - [ ] Implement SHM opening/creation and lifecycle for each client.

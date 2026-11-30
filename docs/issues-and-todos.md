@@ -6,7 +6,7 @@ This document tracks concrete issue-sized work items for the Rust port.
 
 ### Issue 1 — CLI Parity (`-V/-v/-vv/-vvv/-h`)
 - **Goal:** Match reference command-line behavior and failure modes.
-- **Status:** In progress
+- **Status:** Done
 - **Acceptance criteria:**
   - Unknown options fail with a clear error.
   - Verbosity levels are represented internally.
@@ -14,6 +14,7 @@ This document tracks concrete issue-sized work items for the Rust port.
 
 ### Issue 2 — Control Message Parser
 - **Goal:** Parse `<smi> <command> [args]` reliably.
+- **Status:** Done
 - **Acceptance criteria:**
   - Supports `B`, `E`, `P`, `T [peer ...]`.
   - Rejects malformed/unknown command frames.
@@ -21,6 +22,7 @@ This document tracks concrete issue-sized work items for the Rust port.
 
 ### Issue 3 — Per-Client State Isolation
 - **Goal:** Maintain independent state per SMI interface.
+- **Status:** Done
 - **Acceptance criteria:**
   - New SMI creates isolated state.
   - Clearing one client does not affect others.
@@ -56,6 +58,7 @@ This document tracks concrete issue-sized work items for the Rust port.
 
 ### Issue 8 — Regression Harness
 - **Goal:** Guard parity with stable tests.
+- **Status:** Done
 - **Acceptance criteria:**
   - Multi-client isolation scenario implemented.
   - SHM version/consistency test present.
