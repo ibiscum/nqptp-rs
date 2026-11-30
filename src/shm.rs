@@ -4,7 +4,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::{Ordering, fence};
 
 pub const NQPTP_INTERFACE_NAME: &str = "/nqptp";
 pub const NQPTP_SHM_STRUCTURES_VERSION: u16 = 11;
@@ -83,6 +83,13 @@ pub fn shm_backing_path(interface_name: &str) -> Result<PathBuf, ShmError> {
     Ok(shm_base_directory().join(shm_leaf_name(interface_name)?))
 }
 
+fn shm_backing_path_in_directory(
+    interface_name: &str,
+    base_directory: &Path,
+) -> Result<PathBuf, ShmError> {
+    Ok(base_directory.join(shm_leaf_name(interface_name)?))
+}
+
 fn shm_base_directory() -> PathBuf {
     if let Some(directory) = env::var_os("NQPTP_SHM_DIRECTORY") {
         return PathBuf::from(directory);
@@ -124,7 +131,15 @@ pub struct ShmMappedSegment {
 
 impl ShmMappedSegment {
     pub fn create_or_open(interface_name: &str) -> Result<Self, ShmError> {
-        let path = shm_backing_path(interface_name)?;
+        let base_directory = shm_base_directory();
+        Self::create_or_open_in_directory(interface_name, &base_directory)
+    }
+
+    pub fn create_or_open_in_directory(
+        interface_name: &str,
+        base_directory: &Path,
+    ) -> Result<Self, ShmError> {
+        let path = shm_backing_path_in_directory(interface_name, base_directory)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -142,7 +157,11 @@ impl ShmMappedSegment {
         let map = {
             // SAFETY: file is opened read/write and explicitly extended to
             // `size_of::<ShmStructure>()` before mapping.
-            unsafe { MmapOptions::new().len(size_of::<ShmStructure>()).map_mut(&file)? }
+            unsafe {
+                MmapOptions::new()
+                    .len(size_of::<ShmStructure>())
+                    .map_mut(&file)?
+            }
         };
 
         let mut segment = Self {
@@ -167,7 +186,10 @@ impl ShmMappedSegment {
         *self.structure()
     }
 
-    pub fn update_master_clock_info(&mut self, next: Option<ShmStructureSet>) -> Result<(), ShmError> {
+    pub fn update_master_clock_info(
+        &mut self,
+        next: Option<ShmStructureSet>,
+    ) -> Result<(), ShmError> {
         apply_ordered_update(self.structure_mut(), next);
         self.map.flush()?;
         Ok(())
@@ -231,10 +253,10 @@ impl ClientShmManager {
         let drained = std::mem::take(&mut self.segments);
         let mut first_error: Option<ShmError> = None;
         for (_, segment) in drained {
-            if let Err(err) = segment.unlink() {
-                if first_error.is_none() {
-                    first_error = Some(err);
-                }
+            if let Err(err) = segment.unlink()
+                && first_error.is_none()
+            {
+                first_error = Some(err);
             }
         }
         if let Some(err) = first_error {
@@ -255,6 +277,7 @@ mod tests {
         ShmStructureSet, ShmWriter, shm_backing_path,
     };
     use std::mem::{align_of, offset_of, size_of};
+    use std::path::PathBuf;
 
     fn unique_test_interface(prefix: &str) -> String {
         format!(
@@ -318,12 +341,8 @@ mod tests {
             .expect("segment write should succeed");
         drop(segment);
 
-        let reopened =
-            ShmMappedSegment::create_or_open(&interface).expect("reopen should succeed");
-        assert_eq!(
-            reopened.snapshot().main.master_clock_id,
-            0xAABBCCDDEEFF0011
-        );
+        let reopened = ShmMappedSegment::create_or_open(&interface).expect("reopen should succeed");
+        assert_eq!(reopened.snapshot().main.master_clock_id, 0xAABBCCDDEEFF0011);
         reopened.unlink().expect("unlink should succeed");
 
         let path = shm_backing_path(&interface).expect("path should resolve");
@@ -354,5 +373,31 @@ mod tests {
         manager
             .remove_all_clients()
             .expect("remaining segments should remove");
+    }
+
+    #[test]
+    fn can_create_segment_in_custom_directory() {
+        let interface = unique_test_interface("custom-dir");
+        let mut base = std::env::temp_dir();
+        base.push(format!("nqptp-rs-shm-test-{}", std::process::id()));
+        base.push(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+                .to_string(),
+        );
+
+        let mut segment = ShmMappedSegment::create_or_open_in_directory(&interface, &base)
+            .expect("segment create in custom dir");
+        assert!(segment.backing_path().starts_with(PathBuf::from(&base)));
+        segment
+            .update_master_clock_info(Some(ShmStructureSet {
+                master_clock_id: 0xDEAD_BEEF,
+                ..Default::default()
+            }))
+            .expect("custom dir write");
+        assert_eq!(segment.snapshot().main.master_clock_id, 0xDEAD_BEEF);
+        segment.unlink().expect("custom dir unlink");
     }
 }

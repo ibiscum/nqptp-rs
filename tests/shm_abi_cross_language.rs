@@ -15,12 +15,9 @@ fn unique_interface(prefix: &str) -> String {
 }
 
 fn c_compiler() -> Option<&'static str> {
-    for candidate in ["cc", "gcc", "clang"] {
-        if Command::new(candidate).arg("--version").output().is_ok() {
-            return Some(candidate);
-        }
-    }
-    None
+    ["cc", "gcc", "clang"]
+        .into_iter()
+        .find(|candidate| Command::new(candidate).arg("--version").output().is_ok())
 }
 
 fn write_temp_source(prefix: &str, source: &str) -> PathBuf {

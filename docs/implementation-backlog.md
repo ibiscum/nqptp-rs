@@ -17,6 +17,12 @@
 - [ ] Validate layout/size/alignment against reference expectations.
 - [ ] Add integration tests for SHM version and consistency semantics.
 
+### Milestone 2 — Remaining test tasks
+- [x] Add Rust ABI layout assertions (`size`, `align`, `offset`) for SHM structs.
+- [x] Add cross-language C↔Rust SHM interoperability test.
+- [x] Add external-process read/write validation for SHM binary layout.
+- [x] Add custom SHM directory lifecycle test to cover non-default base paths.
+
 ## Milestone 3 — PTP Ingestion and Message Parsing
 - [ ] Open and monitor UDP 319/320 sockets for IPv4 and IPv6.
 - [ ] Route packet handling by sender and message type.
