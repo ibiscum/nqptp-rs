@@ -1,5 +1,5 @@
 # nqptp-rs
-Rust port of the reference [ibiscum/nqptp](https://github.com/ibiscum/nqptp) codebase.
+Rust port of the reference [mikebrady/nqptp](https://github.com/mikebrady/nqptp) codebase.
 
 ## License
 

@@ -1,12 +1,13 @@
 # systemd service examples
 
 This folder contains example files for running `nqptp-rs` as a Linux system service.
-The example has not yet been verified as an installed service against a live PTP client.
+The example has not yet been verified as an installed service against a live hardware PTP client.
 
 ## Files
 
 - [nqptp-rs.service](./nqptp-rs.service): systemd unit example.
 - [nqptp-rs.env](./nqptp-rs.env): optional environment file example for CLI flags.
+- [mock-live-client.sh](./mock-live-client.sh): local UDP mock client for a running service.
 - [ARM64 Docker systemd test](./container/README.md): isolated service verification.
 
 ## Example installation
@@ -24,6 +25,21 @@ The example has not yet been verified as an installed service against a live PTP
 5. Check status/logs:
    - `sudo systemctl status nqptp-rs.service`
    - `sudo journalctl -u nqptp-rs.service -f`
+
+## Mock client verification against a live service
+
+This validates control/PTP ingress and SHM publication/clear against an installed
+service using loopback UDP packets.
+
+1. Make the helper executable:
+   - `chmod +x docs/systemd/mock-live-client.sh`
+2. Run it:
+   - `docs/systemd/mock-live-client.sh`
+3. Optional live logs (separate terminal):
+   - `sudo journalctl -u nqptp-rs.service -f`
+
+Expected result: the script reports a non-zero master clock publication and then a
+zeroed value after a timing-clear control command.
 
 ## Notes
 
