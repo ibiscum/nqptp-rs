@@ -5,13 +5,6 @@ host. Run commands from the repository root.
 
 ## 1. Unit and component tests
 
-### Prerequisites
-
-- Rust and Cargo, with the project dependencies available.
-- A C compiler (`cc`, `gcc`, or `clang`) for the cross-language ABI test.
-- IPv4 and IPv6 loopback networking, and permission to create files in the
-  shared-memory directory (`/dev/shm` by default).
-
 Run the complete local validation:
 
 ```sh
