@@ -10,4 +10,4 @@ repository = "https://github.com/ibiscum/nqptp-rs"
 [dependencies]
 memmap2 = "0.9.5"
 libc = "0.2"
-socket2 = "0.5"
+socket2 = "0.6"
